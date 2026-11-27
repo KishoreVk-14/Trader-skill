@@ -305,6 +305,9 @@ def ensure_background_collector_running():
         t = threading.Thread(target=_background_collector_loop, daemon=True)
         t.start()
 
+# Auto-start collector daemon on server import
+ensure_background_collector_running()
+
 @app.post("/api/collect-cycle")
 def run_collection_cycle():
     """Manual or frontend evaluation trigger."""
