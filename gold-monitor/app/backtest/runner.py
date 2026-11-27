@@ -247,6 +247,7 @@ def run_v2_upgraded(df_gold_5m: pd.DataFrame, df_silver_5m: pd.DataFrame, capita
     open_positions = []
     pending_orders = []
     trade_counter = 1
+    last_order_idx = -100
 
     total_candles = len(df_gold_5m)
     warmup = 300
@@ -261,16 +262,37 @@ def run_v2_upgraded(df_gold_5m: pd.DataFrame, df_silver_5m: pd.DataFrame, capita
         t = current_dt.time()
         wday = current_dt.weekday()
 
-        # 1. Check fills on resting limit orders at 50% CE
+        # 1. Two-Tier Execution: Fills at 50% CE or FVG Boundary Touch
         rem_pending = []
         for order in pending_orders:
-            if idx - order["created_idx"] > 12:
+            if idx - order["created_idx"] > 16:  # 16 bars = 80 min TTL
                 continue
             side = order["side"]
             ce = order["entry_price"]
-            filled = (side == "BUY" and c_low <= ce) or (side == "SELL" and c_high >= ce)
+            bound = order.get("fvg_bound", ce)
+
+            filled = False
+            fill_price = ce
+            if side == "BUY":
+                if c_low <= ce:
+                    filled = True
+                    fill_price = ce
+                elif c_low <= bound:
+                    filled = True
+                    fill_price = bound
+            elif side == "SELL":
+                if c_high >= ce:
+                    filled = True
+                    fill_price = ce
+                elif c_high >= bound:
+                    filled = True
+                    fill_price = bound
+
             if filled and len(open_positions) < 3:
                 order["entry_time"] = c_time
+                order["entry_price"] = round(fill_price, 2)
+                order["risk_dist"] = max(0.40, abs(fill_price - order["stop_loss"]))
+                order["units"] = round(risk_usd_per_trade / order["risk_dist"], 3)
                 order["current_sl"] = order["stop_loss"]
                 order["sl_state"] = "ORIGINAL"
                 order["mfe_r"] = 0.0
@@ -279,7 +301,7 @@ def run_v2_upgraded(df_gold_5m: pd.DataFrame, df_silver_5m: pd.DataFrame, capita
                 rem_pending.append(order)
         pending_orders = rem_pending
 
-        # 2. Evaluate open positions with Step-Ladder Trailing Stop Loss
+        # 2. Evaluate open positions with Progressive Step-Ladder Trailing Stop Loss
         rem_open = []
         for pos in open_positions:
             side = pos["side"]
@@ -293,13 +315,19 @@ def run_v2_upgraded(df_gold_5m: pd.DataFrame, df_silver_5m: pd.DataFrame, capita
                 favorable_r = (c_high - entry) / risk_dist if risk_dist > 0 else 0
                 pos["mfe_r"] = max(pos.get("mfe_r", 0.0), favorable_r)
 
-                # Trailing step-ladder
-                if pos["mfe_r"] >= 3.0 and pos["sl_state"] != "TRAILED_2R":
-                    pos["current_sl"] = entry + (2.0 * risk_dist)
-                    pos["sl_state"] = "TRAILED_2R"
-                elif pos["mfe_r"] >= 2.0 and pos["sl_state"] not in ("TRAILED_1R", "TRAILED_2R"):
-                    pos["current_sl"] = entry + (1.0 * risk_dist)
-                    pos["sl_state"] = "TRAILED_1R"
+                # Institutional Progressive Trailing Step-Ladder
+                if pos["mfe_r"] >= 3.0 and pos["sl_state"] != "TRAILED_2.25R":
+                    pos["current_sl"] = entry + (2.25 * risk_dist)
+                    pos["sl_state"] = "TRAILED_2.25R"
+                elif pos["mfe_r"] >= 2.5 and pos["sl_state"] not in ("TRAILED_1.75R", "TRAILED_2.25R"):
+                    pos["current_sl"] = entry + (1.75 * risk_dist)
+                    pos["sl_state"] = "TRAILED_1.75R"
+                elif pos["mfe_r"] >= 2.0 and pos["sl_state"] not in ("TRAILED_1.25R", "TRAILED_1.75R", "TRAILED_2.25R"):
+                    pos["current_sl"] = entry + (1.25 * risk_dist)
+                    pos["sl_state"] = "TRAILED_1.25R"
+                elif pos["mfe_r"] >= 1.4 and pos["sl_state"] not in ("TRAILED_0.75R", "TRAILED_1.25R", "TRAILED_1.75R", "TRAILED_2.25R"):
+                    pos["current_sl"] = entry + (0.75 * risk_dist)
+                    pos["sl_state"] = "TRAILED_0.75R"
                 elif pos["mfe_r"] >= 1.0 and pos["sl_state"] == "ORIGINAL":
                     pos["current_sl"] = entry + GOLD_SPREAD_USD
                     pos["sl_state"] = "BREAKEVEN"
@@ -308,10 +336,14 @@ def run_v2_upgraded(df_gold_5m: pd.DataFrame, df_silver_5m: pd.DataFrame, capita
                 # Check exit
                 if c_low <= current_sl:
                     exit_price = current_sl
-                    if pos["sl_state"] == "TRAILED_2R":
-                        exit_reason = "TRAILED_SL (+2.0R Locked Profit)"
-                    elif pos["sl_state"] == "TRAILED_1R":
-                        exit_reason = "TRAILED_SL (+1.0R Locked Profit)"
+                    if pos["sl_state"] == "TRAILED_2.25R":
+                        exit_reason = "TRAILED_SL (+2.25R Locked Profit)"
+                    elif pos["sl_state"] == "TRAILED_1.75R":
+                        exit_reason = "TRAILED_SL (+1.75R Locked Profit)"
+                    elif pos["sl_state"] == "TRAILED_1.25R":
+                        exit_reason = "TRAILED_SL (+1.25R Locked Profit)"
+                    elif pos["sl_state"] == "TRAILED_0.75R":
+                        exit_reason = "TRAILED_SL (+0.75R Locked Profit)"
                     elif pos["sl_state"] == "BREAKEVEN":
                         exit_reason = "BREAKEVEN_SL (Capital Protected)"
                     else:
@@ -344,12 +376,19 @@ def run_v2_upgraded(df_gold_5m: pd.DataFrame, df_silver_5m: pd.DataFrame, capita
                 favorable_r = (entry - c_low) / risk_dist if risk_dist > 0 else 0
                 pos["mfe_r"] = max(pos.get("mfe_r", 0.0), favorable_r)
 
-                if pos["mfe_r"] >= 3.0 and pos["sl_state"] != "TRAILED_2R":
-                    pos["current_sl"] = entry - (2.0 * risk_dist)
-                    pos["sl_state"] = "TRAILED_2R"
-                elif pos["mfe_r"] >= 2.0 and pos["sl_state"] not in ("TRAILED_1R", "TRAILED_2R"):
-                    pos["current_sl"] = entry - (1.0 * risk_dist)
-                    pos["sl_state"] = "TRAILED_1R"
+                # Institutional Progressive Trailing Step-Ladder for Shorts
+                if pos["mfe_r"] >= 3.0 and pos["sl_state"] != "TRAILED_2.25R":
+                    pos["current_sl"] = entry - (2.25 * risk_dist)
+                    pos["sl_state"] = "TRAILED_2.25R"
+                elif pos["mfe_r"] >= 2.5 and pos["sl_state"] not in ("TRAILED_1.75R", "TRAILED_2.25R"):
+                    pos["current_sl"] = entry - (1.75 * risk_dist)
+                    pos["sl_state"] = "TRAILED_1.75R"
+                elif pos["mfe_r"] >= 2.0 and pos["sl_state"] not in ("TRAILED_1.25R", "TRAILED_1.75R", "TRAILED_2.25R"):
+                    pos["current_sl"] = entry - (1.25 * risk_dist)
+                    pos["sl_state"] = "TRAILED_1.25R"
+                elif pos["mfe_r"] >= 1.4 and pos["sl_state"] not in ("TRAILED_0.75R", "TRAILED_1.25R", "TRAILED_1.75R", "TRAILED_2.25R"):
+                    pos["current_sl"] = entry - (0.75 * risk_dist)
+                    pos["sl_state"] = "TRAILED_0.75R"
                 elif pos["mfe_r"] >= 1.0 and pos["sl_state"] == "ORIGINAL":
                     pos["current_sl"] = entry - GOLD_SPREAD_USD
                     pos["sl_state"] = "BREAKEVEN"
@@ -357,10 +396,14 @@ def run_v2_upgraded(df_gold_5m: pd.DataFrame, df_silver_5m: pd.DataFrame, capita
                 current_sl = pos["current_sl"]
                 if c_high >= current_sl:
                     exit_price = current_sl
-                    if pos["sl_state"] == "TRAILED_2R":
-                        exit_reason = "TRAILED_SL (+2.0R Locked Profit)"
-                    elif pos["sl_state"] == "TRAILED_1R":
-                        exit_reason = "TRAILED_SL (+1.0R Locked Profit)"
+                    if pos["sl_state"] == "TRAILED_2.25R":
+                        exit_reason = "TRAILED_SL (+2.25R Locked Profit)"
+                    elif pos["sl_state"] == "TRAILED_1.75R":
+                        exit_reason = "TRAILED_SL (+1.75R Locked Profit)"
+                    elif pos["sl_state"] == "TRAILED_1.25R":
+                        exit_reason = "TRAILED_SL (+1.25R Locked Profit)"
+                    elif pos["sl_state"] == "TRAILED_0.75R":
+                        exit_reason = "TRAILED_SL (+0.75R Locked Profit)"
                     elif pos["sl_state"] == "BREAKEVEN":
                         exit_reason = "BREAKEVEN_SL (Capital Protected)"
                     else:
@@ -396,9 +439,15 @@ def run_v2_upgraded(df_gold_5m: pd.DataFrame, df_silver_5m: pd.DataFrame, capita
             equity_curve.append({"time": c_time, "equity": round(equity, 2)})
 
         # 3. Check for new setup signal with V2 session & OB rules
-        # Strict Rule: Avoid London Open 12:30 PM to 1:45 PM IST (07:00 to 08:15 UTC)
+        # Strict Rules:
+        # - Avoid London Open Judas swing: 07:00 to 08:15 UTC (12:30-1:45 PM IST)
+        # - Avoid NY Open cash equity shakeout: 13:20 to 14:10 UTC (09:20-10:10 AM ET)
+        # - Minimum 6 bars (30 min) between new orders to prevent correlated duplicate entries
         in_london_blackout = (time(7, 0) <= t < time(8, 15))
-        if wday < 5 and not in_london_blackout and (len(open_positions) + len(pending_orders)) < 3:
+        in_ny_open_shakeout = (time(13, 20) <= t < time(14, 10))
+        is_too_soon = (idx - last_order_idx) < 6
+
+        if wday < 5 and not in_london_blackout and not in_ny_open_shakeout and not is_too_soon and (len(open_positions) + len(pending_orders)) < 3:
             three_green = closes[idx-2] > opens[idx-2] and closes[idx-1] > opens[idx-1] and closes[idx] > opens[idx]
             three_red = closes[idx-2] < opens[idx-2] and closes[idx-1] < opens[idx-1] and closes[idx] < opens[idx]
 
@@ -421,6 +470,7 @@ def run_v2_upgraded(df_gold_5m: pd.DataFrame, df_silver_5m: pd.DataFrame, capita
                     sl = plan["stop_loss"]
                     tp = plan["take_profit"]
                     side = plan["side"]
+                    fvg_bound = plan.get("fvg_top") if side == "BUY" else plan.get("fvg_bottom")
                     risk_dist = abs(entry_ce - sl)
 
                     if risk_dist > 0.40:
@@ -432,17 +482,19 @@ def run_v2_upgraded(df_gold_5m: pd.DataFrame, df_silver_5m: pd.DataFrame, capita
                             "created_idx": idx,
                             "entry_time": c_time,
                             "entry_price": round(entry_ce, 2),
+                            "fvg_bound": round(fvg_bound, 2) if fvg_bound else round(entry_ce, 2),
                             "stop_loss": round(sl, 2),
                             "take_profit": round(tp, 2),
                             "risk_dist": risk_dist,
                             "units": round(units, 3),
                             "risk_usd": round(risk_usd_per_trade, 2),
                             "rr_planned": round(plan["rr_ratio"], 2),
-                            "reason": f"V2 Advanced Institutional: 4H/1H/15M trend + FVG mitigation + OB alignment -> 50% CE (${plan['ce_50']:.2f}) -> Step-ladder Trailing SL active (Avoided 12:30-1:45 PM IST). Target DOL (${tp:.2f})",
+                            "reason": f"V2 Advanced Institutional: 4H/1H/15M trend + FVG mitigation + OB alignment -> 50% CE (${plan['ce_50']:.2f}) -> Progressive Trailing SL (Avoided 12:30-1:45 PM IST & NY Open Whipsaw). Target DOL (${tp:.2f})",
                             "session": eval_res.get("session", "ALL_4_SESSIONS")
                         }
                         pending_orders.append(order)
                         trade_counter += 1
+                        last_order_idx = idx
 
     # Metrics
     wins = [t for t in trades if t["pnl_usd"] > 0]

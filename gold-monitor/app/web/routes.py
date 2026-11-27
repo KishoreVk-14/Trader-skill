@@ -1,23 +1,29 @@
 """Flask Web Application & REST API for Gold SMC Strategy Monitor."""
 import os
 import json
+import time
+import threading
 import pandas as pd
 from datetime import datetime, timezone
-from flask import Flask, render_template, jsonify, request
+from flask import Flask, render_template, jsonify, request, Response, stream_with_context
 from app.config import (
     GOLD_SYMBOL, BENCHMARK_SYMBOL, WEB_HOST, WEB_PORT
 )
 from app.database.db import (
     init_db, read_candles, save_candles, log_run,
-    get_latest_runs, get_account, get_paper_trades
+    get_latest_runs, get_account, get_paper_trades,
+    get_pending_orders, get_daily_desk_stats
 )
 from app.api.market_data import (
-    fetch_twelve_data, generate_synthetic_candles, resample_candles
+    fetch_twelve_data, generate_synthetic_candles, resample_candles,
+    fetch_latest_market_bars
 )
 from app.smc.strategy import evaluate_strategy
 from app.smc.fvg import find_fvgs
+from app.smc.news import check_economic_news_blackout
 from app.paper_trading.engine import (
-    process_market_candle, get_performance_summary
+    process_market_candle, get_performance_summary,
+    calculate_forex_order_ticket
 )
 from app.backtest.runner import run_one_year_backtest
 
@@ -27,7 +33,7 @@ app = Flask(
     static_folder=os.path.join(os.path.dirname(__file__), "..", "..", "static")
 )
 app.config["TEMPLATES_AUTO_RELOAD"] = True
-app.jinja_env.auto_reload = True
+app.config["SEND_FILE_MAX_AGE_DEFAULT"] = 0
 
 def ensure_initial_market_data():
     """Seeds database with high-resolution Gold & Silver candles if empty."""
@@ -92,7 +98,8 @@ def get_market_state():
         "last_candle": last_candle,
         "strategy": state,
         "active_fvgs_5m": fvgs_5m[-6:],
-        "active_fvgs_1h": fvgs_1h[-4:]
+        "active_fvgs_1h": fvgs_1h[-4:],
+        "news": check_economic_news_blackout()
     })
 
 @app.get("/api/history")
@@ -102,6 +109,11 @@ def get_history():
     limit = min(1000, max(50, int(request.args.get("limit", 300))))
     rows = read_candles(GOLD_SYMBOL, interval, limit=limit)
     return jsonify(rows)
+
+@app.get("/api/news")
+def get_news_status():
+    """Returns live Tier-1 USD Economic News calendar and blackout status."""
+    return jsonify(check_economic_news_blackout())
 
 @app.get("/api/paper/summary")
 def get_paper_summary():
@@ -126,6 +138,66 @@ def get_paper_trade_list():
         limit=limit
     ))
 
+@app.get("/api/paper/pending")
+def get_pending_orders_list():
+    status = request.args.get("status", "PENDING")
+    limit = min(100, max(1, int(request.args.get("limit", 50))))
+    return jsonify(get_pending_orders(status=status, limit=limit))
+
+@app.get("/api/desk-status")
+def get_desk_status():
+    """Returns today's desk metrics, circuit breaker status and loss cap tracking."""
+    return jsonify(get_daily_desk_stats())
+
+@app.get("/api/order-ticket")
+def get_order_ticket():
+    """
+    Returns an institutional Forex execution ticket (MT5 MQL5/Python and Webhook).
+    If parameters are not provided, generates ticket from the latest pending order or active signal.
+    """
+    entry = request.args.get("entry", type=float)
+    sl = request.args.get("sl", type=float)
+    tp = request.args.get("tp", type=float)
+    side = request.args.get("side", "BUY").upper()
+    risk_pct = request.args.get("risk_pct", 0.01, type=float)
+
+    acct = get_account()
+    equity = acct["cash_balance"]
+
+    if not entry or not sl or not tp:
+        # Check active pending orders first
+        pending = get_pending_orders(status="PENDING", limit=1)
+        if pending:
+            p = pending[0]
+            entry = float(p["entry_ce"])
+            sl = float(p["stop_loss"])
+            tp = float(p["take_profit"])
+            side = p["side"]
+        else:
+            # Check market strategy signal
+            c_5m = read_candles(GOLD_SYMBOL, "5min", limit=120)
+            c_15m = read_candles(GOLD_SYMBOL, "15min", limit=100)
+            c_1h = read_candles(GOLD_SYMBOL, "1h", limit=80)
+            c_4h = read_candles(GOLD_SYMBOL, "4h", limit=60)
+            c_silver = read_candles(BENCHMARK_SYMBOL, "5min", limit=60)
+            state = evaluate_strategy(pd.DataFrame(c_4h), pd.DataFrame(c_1h), pd.DataFrame(c_15m), pd.DataFrame(c_5m), pd.DataFrame(c_silver) if c_silver else None)
+            plan = state.get("trade_plan")
+            if plan:
+                entry = float(plan["entry_price"])
+                sl = float(plan["stop_loss"])
+                tp = float(plan["take_profit"])
+                side = plan["side"]
+            else:
+                # Default benchmark ticket from current price
+                last_price = float(c_5m[-1]["close"]) if c_5m else 2680.0
+                entry = round(last_price, 2)
+                sl = round(last_price - 5.0, 2)
+                tp = round(last_price + 10.0, 2)
+                side = "BUY"
+
+    ticket = calculate_forex_order_ticket(equity, risk_pct, entry, sl, tp, side)
+    return jsonify(ticket)
+
 @app.get("/api/backtest")
 def get_backtest_data():
     version = request.args.get("version", "v2")
@@ -141,12 +213,31 @@ def get_activity():
     limit = min(200, max(1, int(request.args.get("limit", 50))))
     return jsonify(get_latest_runs(status=status, interval=interval, search=search, limit=limit))
 
-from app.api.market_data import (
-    fetch_twelve_data, generate_synthetic_candles, resample_candles,
-    fetch_latest_market_bars
-)
-import threading
-import time
+@app.get("/api/stream")
+def stream_events():
+    """Server-Sent Events (SSE) live push stream for real-time market updates."""
+    def event_stream():
+        last_sent_price = None
+        while True:
+            try:
+                c_5m = read_candles(GOLD_SYMBOL, "5min", limit=1)
+                if c_5m:
+                    c = c_5m[-1]
+                    curr_price = float(c["close"])
+                    # Send update every cycle or whenever price changes
+                    payload = {
+                        "type": "live_tick",
+                        "symbol": GOLD_SYMBOL,
+                        "price": curr_price,
+                        "candle": c,
+                        "news": check_economic_news_blackout()
+                    }
+                    yield f"data: {json.dumps(payload)}\n\n"
+                    last_sent_price = curr_price
+            except Exception:
+                pass
+            time.sleep(5)
+    return Response(stream_with_context(event_stream()), mimetype="text/event-stream")
 
 def run_collection_cycle_internal():
     """Internal helper to fetch live bars, evaluate strategy, and process paper orders."""

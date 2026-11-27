@@ -7,6 +7,7 @@ let marketChart = null;
 let equityChart = null;
 let liveMarketData = null;
 let allBacktestTrades = [];
+let lastSeenSignal = null;
 
 // Helper functions
 const fmt = (v, n = 2) => (v === null || v === undefined) ? "—" : Number(v).toFixed(n);
@@ -86,6 +87,19 @@ async function refreshMarketOverview() {
     liveMarketData = data;
     const strat = data.strategy;
     const last = data.last_candle;
+
+    if (data.news) {
+      updateNewsUI(data.news);
+    }
+    updateDeskStatus();
+
+    // Trigger audio chime if new entry signal appears
+    if (strat && strat.signal && strat.signal.includes("ENTRY") && lastSeenSignal !== strat.signal) {
+      playSignalChime();
+    }
+    if (strat) {
+      lastSeenSignal = strat.signal;
+    }
 
     if (last) {
       $("#hero-price").textContent = fmtMoney(last.close);
@@ -187,7 +201,47 @@ let candleSeries = null;
 let ema50Series = null;
 let ema200Series = null;
 let fvgPriceLine = null;
+let fvgTopLine = null;
+let fvgBottomLine = null;
+let entryPriceLine = null;
+let slPriceLine = null;
+let tpPriceLine = null;
 let lastOhlcBarData = null;
+let inspectedTrade = null;
+
+function clearChartOverlays() {
+  if (!candleSeries) return;
+  if (entryPriceLine) { try { candleSeries.removePriceLine(entryPriceLine); } catch (e) {} entryPriceLine = null; }
+  if (slPriceLine) { try { candleSeries.removePriceLine(slPriceLine); } catch (e) {} slPriceLine = null; }
+  if (tpPriceLine) { try { candleSeries.removePriceLine(tpPriceLine); } catch (e) {} tpPriceLine = null; }
+  if (fvgPriceLine) { try { candleSeries.removePriceLine(fvgPriceLine); } catch (e) {} fvgPriceLine = null; }
+  if (fvgTopLine) { try { candleSeries.removePriceLine(fvgTopLine); } catch (e) {} fvgTopLine = null; }
+  if (fvgBottomLine) { try { candleSeries.removePriceLine(fvgBottomLine); } catch (e) {} fvgBottomLine = null; }
+}
+
+function updateNewsUI(news) {
+  const pill = $("#news-pill");
+  const text = $("#news-status-text");
+  if (!pill || !text || !news) return;
+
+  if (news.in_blackout) {
+    pill.style.borderColor = "var(--red)";
+    pill.style.color = "var(--red)";
+    text.textContent = `BLACKOUT: ${news.event_name ? news.event_name.slice(0, 24) : 'Tier-1 News'}`;
+    pill.title = news.reason;
+  } else if (news.upcoming_events && news.upcoming_events.length && news.upcoming_events[0].minutes_until <= 60) {
+    const next = news.upcoming_events[0];
+    pill.style.borderColor = "var(--gold)";
+    pill.style.color = "var(--gold)";
+    text.textContent = `NEWS IN ${next.minutes_until}m: ${next.name.slice(0, 18)}…`;
+    pill.title = `Upcoming: ${next.name} at ${next.event_time_utc}`;
+  } else {
+    pill.style.borderColor = "rgba(54, 211, 153, 0.4)";
+    pill.style.color = "var(--green)";
+    text.textContent = "USD NEWS: CLEAR";
+    pill.title = "No high-impact economic news in immediate window";
+  }
+}
 
 function updateOhlcHeader(bar) {
   if (!bar) return;
@@ -384,27 +438,162 @@ async function loadMarketChart(timeframe = "5min") {
     ema50Series.setData(ema50Data);
     ema200Series.setData(ema200Data);
 
-    // Active FVG 50% CE Price Line
-    if (fvgPriceLine) {
-      try { candleSeries.removePriceLine(fvgPriceLine); } catch (e) {}
-      fvgPriceLine = null;
+    // Clear previous overlays and render dynamic levels
+    clearChartOverlays();
+
+    const showPlan = $("#layer-plan") ? $("#layer-plan").checked : true;
+    const showFvg = $("#layer-fvg") ? $("#layer-fvg").checked : true;
+
+    // 1. If auditing an inspected trade from Paper or Backtest, draw its exact levels
+    if (inspectedTrade && showPlan) {
+      if (inspectedTrade.entry_price) {
+        entryPriceLine = candleSeries.createPriceLine({
+          price: floatVal(inspectedTrade.entry_price),
+          color: '#f5b942',
+          lineWidth: 2,
+          lineStyle: LightweightCharts.LineStyle.Solid,
+          axisLabelVisible: true,
+          title: `TRADE #${inspectedTrade.id} ENTRY ($${fmt(inspectedTrade.entry_price)})`,
+        });
+      }
+      if (inspectedTrade.stop_loss) {
+        slPriceLine = candleSeries.createPriceLine({
+          price: floatVal(inspectedTrade.stop_loss),
+          color: '#ef4444',
+          lineWidth: 2,
+          lineStyle: LightweightCharts.LineStyle.Dashed,
+          axisLabelVisible: true,
+          title: `STOP LOSS ($${fmt(inspectedTrade.stop_loss)})`,
+        });
+      }
+      if (inspectedTrade.take_profit) {
+        tpPriceLine = candleSeries.createPriceLine({
+          price: floatVal(inspectedTrade.take_profit),
+          color: '#22c55e',
+          lineWidth: 2,
+          lineStyle: LightweightCharts.LineStyle.Dashed,
+          axisLabelVisible: true,
+          title: `TAKE PROFIT ($${fmt(inspectedTrade.take_profit)})`,
+        });
+      }
+    } else if (liveMarketData && liveMarketData.strategy && liveMarketData.strategy.trade_plan && showPlan) {
+      // 2. Otherwise draw the active live trade plan
+      const plan = liveMarketData.strategy.trade_plan;
+      if (plan.entry_price) {
+        entryPriceLine = candleSeries.createPriceLine({
+          price: floatVal(plan.entry_price),
+          color: '#f5b942',
+          lineWidth: 2,
+          lineStyle: LightweightCharts.LineStyle.Solid,
+          axisLabelVisible: true,
+          title: `50% CE ENTRY ($${fmt(plan.entry_price)})`,
+        });
+      }
+      if (plan.stop_loss) {
+        slPriceLine = candleSeries.createPriceLine({
+          price: floatVal(plan.stop_loss),
+          color: '#ef4444',
+          lineWidth: 2,
+          lineStyle: LightweightCharts.LineStyle.Dashed,
+          axisLabelVisible: true,
+          title: `STOP LOSS ($${fmt(plan.stop_loss)})`,
+        });
+      }
+      if (plan.take_profit) {
+        tpPriceLine = candleSeries.createPriceLine({
+          price: floatVal(plan.take_profit),
+          color: '#22c55e',
+          lineWidth: 2,
+          lineStyle: LightweightCharts.LineStyle.Dashed,
+          axisLabelVisible: true,
+          title: `TARGET DOL ($${fmt(plan.take_profit)})`,
+        });
+      }
     }
 
-    const showFvg = $("#layer-fvg") ? $("#layer-fvg").checked : true;
-    if (showFvg && liveMarketData && liveMarketData.strategy && liveMarketData.strategy.active_fvgs) {
-      const fvgs = liveMarketData.strategy.active_fvgs;
+    // 3. Render FVG overlays
+    if (showFvg && liveMarketData) {
+      const fvgs = liveMarketData.active_fvgs_5m || (liveMarketData.strategy ? liveMarketData.strategy.active_fvgs : []);
       if (fvgs && fvgs.length) {
         const lastFvg = fvgs[fvgs.length - 1];
         const ceVal = floatVal(lastFvg.ce_50 || ((lastFvg.top + lastFvg.bottom) / 2));
+        const isBull = lastFvg.type === "BULLISH";
         fvgPriceLine = candleSeries.createPriceLine({
           price: ceVal,
-          color: '#36d399',
+          color: isBull ? '#36d399' : '#f87272',
           lineWidth: 2,
           lineStyle: LightweightCharts.LineStyle.Dashed,
           axisLabelVisible: true,
           title: `5M FVG 50% CE ($${fmt(ceVal)})`,
         });
+        if (lastFvg.top) {
+          fvgTopLine = candleSeries.createPriceLine({
+            price: floatVal(lastFvg.top),
+            color: isBull ? 'rgba(54, 211, 153, 0.4)' : 'rgba(248, 114, 114, 0.4)',
+            lineWidth: 1,
+            lineStyle: LightweightCharts.LineStyle.Dotted,
+            axisLabelVisible: false,
+            title: `FVG Top ($${fmt(lastFvg.top)})`,
+          });
+        }
+        if (lastFvg.bottom) {
+          fvgBottomLine = candleSeries.createPriceLine({
+            price: floatVal(lastFvg.bottom),
+            color: isBull ? 'rgba(54, 211, 153, 0.4)' : 'rgba(248, 114, 114, 0.4)',
+            lineWidth: 1,
+            lineStyle: LightweightCharts.LineStyle.Dotted,
+            axisLabelVisible: false,
+            title: `FVG Bottom ($${fmt(lastFvg.bottom)})`,
+          });
+        }
       }
+    }
+
+    // 4. Render markers on chart candles for executed or inspected trade
+    const showMarkers = $("#layer-markers") ? $("#layer-markers").checked : true;
+    if (showMarkers && inspectedTrade) {
+      const markers = [];
+      if (inspectedTrade.entry_time) {
+        const tSec = Math.floor(new Date(inspectedTrade.entry_time).getTime() / 1000);
+        let closest = null;
+        let minDiff = Infinity;
+        for (const c of chartCandles) {
+          const d = Math.abs(c.time - tSec);
+          if (d < minDiff) { minDiff = d; closest = c.time; }
+        }
+        if (closest && minDiff <= 3600) {
+          markers.push({
+            time: closest,
+            position: inspectedTrade.side === "BUY" ? "belowBar" : "aboveBar",
+            color: inspectedTrade.side === "BUY" ? "#22c55e" : "#ef4444",
+            shape: inspectedTrade.side === "BUY" ? "arrowUp" : "arrowDown",
+            text: `Entry #${inspectedTrade.id} ($${fmt(inspectedTrade.entry_price)})`,
+          });
+        }
+      }
+      if (inspectedTrade.exit_time) {
+        const exSec = Math.floor(new Date(inspectedTrade.exit_time).getTime() / 1000);
+        let exClosest = null;
+        let exMinDiff = Infinity;
+        for (const c of chartCandles) {
+          const d = Math.abs(c.time - exSec);
+          if (d < exMinDiff) { exMinDiff = d; exClosest = c.time; }
+        }
+        if (exClosest && exMinDiff <= 3600) {
+          const isWin = (inspectedTrade.pnl_usd || 0) >= 0;
+          markers.push({
+            time: exClosest,
+            position: inspectedTrade.side === "BUY" ? "aboveBar" : "belowBar",
+            color: isWin ? "#22c55e" : "#ef4444",
+            shape: "circle",
+            text: `Exit #${inspectedTrade.id} (${fmt(inspectedTrade.r_multiple)}R)`,
+          });
+        }
+      }
+      markers.sort((a, b) => a.time - b.time);
+      candleSeries.setMarkers(markers);
+    } else if (candleSeries) {
+      candleSeries.setMarkers([]);
     }
 
     // Apply layer visibility filters
@@ -423,6 +612,8 @@ function updateChartLayers() {
   const showEma50 = $("#layer-ema50") ? $("#layer-ema50").checked : true;
   const showEma200 = $("#layer-ema200") ? $("#layer-ema200").checked : true;
   const showFvg = $("#layer-fvg") ? $("#layer-fvg").checked : true;
+  const showPlan = $("#layer-plan") ? $("#layer-plan").checked : true;
+  const showMarkers = $("#layer-markers") ? $("#layer-markers").checked : true;
 
   if (candleSeries) {
     candleSeries.applyOptions({ visible: showPrice });
@@ -435,6 +626,21 @@ function updateChartLayers() {
   }
   if (fvgPriceLine && candleSeries) {
     fvgPriceLine.applyOptions({ lineVisible: showFvg });
+  }
+  if (fvgTopLine && candleSeries) {
+    fvgTopLine.applyOptions({ lineVisible: showFvg });
+  }
+  if (fvgBottomLine && candleSeries) {
+    fvgBottomLine.applyOptions({ lineVisible: showFvg });
+  }
+  if (entryPriceLine && candleSeries) {
+    entryPriceLine.applyOptions({ lineVisible: showPlan });
+  }
+  if (slPriceLine && candleSeries) {
+    slPriceLine.applyOptions({ lineVisible: showPlan });
+  }
+  if (tpPriceLine && candleSeries) {
+    tpPriceLine.applyOptions({ lineVisible: showPlan });
   }
 }
 
@@ -535,6 +741,37 @@ async function loadPaperTrading() {
       badgeEl.textContent = `Showing ${filteredTrades.length} trades (${openTrades.length} open, ${closedTrades.length} closed) · P&L: ${fmtMoney(closedPnl)}`;
     }
 
+    // Render Pending Limit Orders
+    try {
+      const pendingOrders = await apiGet(`/api/paper/pending?status=PENDING`);
+      const pendingBadge = $("#pending-count-badge");
+      if (pendingBadge) pendingBadge.textContent = `${pendingOrders.length} Pending`;
+      const pendingTbody = $("#pending-orders-tbody");
+      if (pendingTbody) {
+        if (pendingOrders.length) {
+          pendingTbody.innerHTML = pendingOrders.map(p => `
+            <tr>
+              <td>#${p.id}</td>
+              <td><b>${p.symbol}</b></td>
+              <td><span class="badge ${p.side === 'BUY' ? 'badge-green' : 'badge-red'}">${p.side} LIMIT</span></td>
+              <td class="font-mono">${p.created_time}</td>
+              <td class="font-mono" style="color:var(--gold); font-weight:700;">$${fmt(p.entry_ce)}</td>
+              <td class="font-mono">$${fmt(p.fvg_boundary)}</td>
+              <td class="font-mono text-red">$${fmt(p.stop_loss)}</td>
+              <td class="font-mono text-green">$${fmt(p.take_profit)}</td>
+              <td class="font-mono" style="color:#10b981; font-weight:700;">${(p.units / 100).toFixed(2)} Lots</td>
+              <td><span class="badge badge-warning">${p.bars_remaining} bars</span></td>
+              <td><span class="badge badge-gold">WAITING FVG FILL</span></td>
+            </tr>
+          `).join("");
+        } else {
+          pendingTbody.innerHTML = `<tr><td colspan="11" class="empty-state">No pending limit orders. The engine queues orders when all 7 gates align and waits up to 16 bars for FVG fill.</td></tr>`;
+        }
+      }
+    } catch (perr) {
+      console.error("Pending orders load error:", perr);
+    }
+
     // Render Open
     const openTbody = $("#open-trades-tbody");
     if (openTrades.length) {
@@ -597,6 +834,8 @@ async function inspectPaperTrade(tradeId) {
   const trades = await apiGet(`/api/paper/trades?limit=200`);
   const trade = trades.find(t => t.id === tradeId);
   if (!trade) return;
+
+  inspectedTrade = trade;
 
   // Switch to chart tab
   $$(".nav-btn").forEach(b => b.classList.toggle("active", b.dataset.tab === "chart-tab"));
@@ -965,6 +1204,8 @@ function inspectBacktestTrade(tradeId) {
   const t = allBacktestTrades.find(x => x.id === tradeId);
   if (!t) return;
 
+  inspectedTrade = t;
+
   // Switch to chart tab
   $$(".nav-btn").forEach(b => b.classList.toggle("active", b.dataset.tab === "chart-tab"));
   $$(".tab-pane").forEach(p => p.classList.toggle("active", p.id === "chart-tab"));
@@ -1047,7 +1288,7 @@ document.addEventListener("DOMContentLoaded", () => {
   });
 
   // Chart layer checkboxes & limit select
-  ["layer-price", "layer-ema50", "layer-ema200", "layer-fvg"].forEach(id => {
+  ["layer-price", "layer-ema50", "layer-ema200", "layer-fvg", "layer-plan", "layer-markers"].forEach(id => {
     const el = document.getElementById(id);
     if (el) el.addEventListener("change", updateChartLayers);
   });
@@ -1117,10 +1358,137 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   });
 
+  // Order Ticket Modal listeners
+  if ($("#btn-order-ticket")) {
+    $("#btn-order-ticket").addEventListener("click", openOrderTicketModal);
+  }
+  if ($("#btn-close-ticket-modal")) {
+    $("#btn-close-ticket-modal").addEventListener("click", closeOrderTicketModal);
+  }
+  const modalEl = $("#modal-order-ticket");
+  if (modalEl) {
+    modalEl.addEventListener("click", e => {
+      if (e.target === modalEl) closeOrderTicketModal();
+    });
+  }
+  if ($("#btn-copy-mt5")) {
+    $("#btn-copy-mt5").addEventListener("click", () => {
+      const code = $("#ticket-mt5-code").textContent;
+      navigator.clipboard.writeText(code).then(() => {
+        $("#btn-copy-mt5").textContent = "Copied ✓";
+        setTimeout(() => $("#btn-copy-mt5").textContent = "Copy Code", 2000);
+      });
+    });
+  }
+  if ($("#btn-copy-webhook")) {
+    $("#btn-copy-webhook").addEventListener("click", () => {
+      const json = $("#ticket-webhook-json").textContent;
+      navigator.clipboard.writeText(json).then(() => {
+        $("#btn-copy-webhook").textContent = "Copied ✓";
+        setTimeout(() => $("#btn-copy-webhook").textContent = "Copy JSON", 2000);
+      });
+    });
+  }
+
   // Initial boot
   refreshMarketOverview();
+  updateDeskStatus();
+  initRealTimeStream();
   setInterval(refreshMarketOverview, 30000); // 30s auto-refresh
 });
+
+// Update Desk Circuit Breaker Status
+async function updateDeskStatus() {
+  try {
+    const desk = await apiGet("/api/desk-status");
+    const pill = $("#desk-status-text");
+    const dot = $(".desk-dot");
+    if (pill) {
+      if (desk.circuit_breaker_active) {
+        pill.textContent = `DESK: HALTED (${desk.breaker_reason})`;
+        pill.style.color = "var(--red, #ef4444)";
+        if (dot) dot.style.background = "var(--red, #ef4444)";
+      } else {
+        pill.textContent = `DESK: ACTIVE (${desk.losses}/${desk.max_daily_losses_limit} Losses)`;
+        pill.style.color = "var(--green, #36d399)";
+        if (dot) dot.style.background = "var(--green, #36d399)";
+      }
+    }
+  } catch (err) {
+    console.error("Desk status error:", err);
+  }
+}
+
+// Web Audio API synthesizer for instant trade signal audio alerts
+function playSignalChime() {
+  try {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) return;
+    const ctx = new AudioCtx();
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.type = "sine";
+    osc.frequency.setValueAtTime(587.33, ctx.currentTime); // D5
+    osc.frequency.exponentialRampToValueAtTime(880, ctx.currentTime + 0.15); // A5
+    gain.gain.setValueAtTime(0.15, ctx.currentTime);
+    gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.5);
+    osc.start();
+    osc.stop(ctx.currentTime + 0.5);
+  } catch (e) {}
+}
+
+// Order Ticket Modal Functions
+async function openOrderTicketModal() {
+  const modal = $("#modal-order-ticket");
+  if (!modal) return;
+  try {
+    const ticket = await apiGet("/api/order-ticket");
+    $("#ticket-side").textContent = `${ticket.side} LIMIT`;
+    $("#ticket-side").style.color = ticket.side === "BUY" ? "#10b981" : "#ef4444";
+    $("#ticket-lots").textContent = `${ticket.standard_lots} Lots`;
+    $("#ticket-risk").textContent = `$${ticket.risk_usd.toFixed(2)} (1%)`;
+    $("#ticket-rr").textContent = `${ticket.rr_ratio}R`;
+    $("#ticket-entry").textContent = `$${ticket.entry.toFixed(2)}`;
+    $("#ticket-sl").textContent = `$${ticket.stop_loss.toFixed(2)}`;
+    $("#ticket-tp").textContent = `$${ticket.take_profit.toFixed(2)}`;
+    $("#ticket-mt5-code").textContent = ticket.mt5_snippet || "";
+    $("#ticket-webhook-json").textContent = JSON.stringify(ticket.webhook_payload, null, 2);
+    modal.style.display = "flex";
+  } catch (err) {
+    console.error("Order ticket error:", err);
+  }
+}
+
+function closeOrderTicketModal() {
+  const modal = $("#modal-order-ticket");
+  if (modal) modal.style.display = "none";
+}
+
+// Server-Sent Events (SSE) Live Stream
+function initRealTimeStream() {
+  if (!window.EventSource) return;
+  try {
+    const es = new EventSource("/api/stream");
+    es.onmessage = e => {
+      try {
+        const msg = JSON.parse(e.data);
+        if (msg.type === "live_tick") {
+          if (msg.price && $("#hero-price")) {
+            $("#hero-price").textContent = fmtMoney(msg.price);
+          }
+          if (msg.news) {
+            updateNewsUI(msg.news);
+          }
+        }
+      } catch (err) {}
+    };
+    es.onerror = () => {
+      es.close();
+    };
+  } catch (e) {}
+}
 
 // Utility Debounce
 function debounce(fn, ms) {
