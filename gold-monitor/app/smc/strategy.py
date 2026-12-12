@@ -1,5 +1,5 @@
 """Complete Gold SMC Strategy State Machine & Signal Generator.
-Implements the exact 4H -> 1H -> 15M -> 5M institutional rule set.
+Implements the exact 4H -> 1H -> 15M -> 5M institutional rule set with SMT & News Blackout.
 """
 from datetime import datetime, timezone
 import pandas as pd
@@ -8,6 +8,7 @@ from app.smc.sessions import get_session_info
 from app.smc.structure import analyze_order_flow, find_swings
 from app.smc.fvg import find_fvgs, check_htf_fvg_mitigation
 from app.smc.smt import detect_smt_divergence
+from app.smc.news import check_economic_news_blackout
 from app.config import GOLD_SPREAD_USD, SL_BUFFER_ATR_MULT, MIN_RR_RATIO
 
 def check_three_candles_displacement(df_5m: pd.DataFrame, expected_direction: str = "BULLISH") -> Dict[str, Any]:
@@ -123,16 +124,18 @@ def evaluate_strategy(
     df_15m: pd.DataFrame,
     df_5m: pd.DataFrame,
     silver_df: Optional[pd.DataFrame] = None,
+    dxy_df: Optional[pd.DataFrame] = None,
     current_time: Optional[datetime] = None
 ) -> Dict[str, Any]:
     """
-    Evaluates the full multi-timeframe strategy:
+    Evaluates the full multi-timeframe institutional strategy:
     Step 1: 4H Macro Trend
     Step 2: 15M Intraday Alignment
     Step 3: 4H / 1H FVG Retracement & Mitigation (Internal Liquidity)
-    Step 4: Reversal with SMT Divergence
+    Step 4: Reversal with SMT Divergence (Silver & DXY)
     Step 5: 5M 3 Consecutive Candles Displacement & 5M FVG
-    Step 6: Entry at 50% CE, SL at 5M/15M swing, Target at 5M/15M DOL
+    Step 6: Session Killzone
+    Step 7: Tier-1 USD Economic News Blackout Check
     """
     if current_time is None:
         if len(df_5m):
@@ -142,6 +145,7 @@ def evaluate_strategy(
             current_time = datetime.now(timezone.utc)
 
     session_info = get_session_info(current_time)
+    news_info = check_economic_news_blackout(current_time)
 
     # 1. 4H Macro Trend & Order Flow
     flow_4h = analyze_order_flow(df_4h)
@@ -163,8 +167,8 @@ def evaluate_strategy(
     fvgs_1h = find_fvgs(df_1h, min_gap_usd=0.35)
     htf_fvgs = fvgs_4h + fvgs_1h
 
-    # 5. SMT Divergence Check
-    smt_info = detect_smt_divergence(df_5m, silver_df)
+    # 5. SMT Divergence Check against Silver and DXY
+    smt_info = detect_smt_divergence(df_5m, silver_df, dxy_df)
 
     # Swing extremes on 5M and 15M for SL and DOL (Draw on Liquidity)
     swings_5m = find_swings(df_5m, window=2)
@@ -181,12 +185,14 @@ def evaluate_strategy(
     trade_plan = None
     reasoning_chain = {}
 
+    allowed_by_news = news_info["allowed_to_trade"]
+
     if is_bullish_bias:
         # Step 3: HTF Mitigation
         mitigation_check = check_htf_fvg_mitigation(curr_price, htf_fvgs, expected_type="BULLISH")
         htf_mitigated = mitigation_check is not None and mitigation_check["is_mitigated"]
 
-        # Step 4: SMT Check (or momentum divergence)
+        # Step 4: SMT Check
         smt_passed = smt_info["has_smt"] and smt_info["type"] == "BULLISH_SMT"
 
         # Step 5: 5M 3 straight green candles displacement
@@ -198,8 +204,9 @@ def evaluate_strategy(
         gates.append({"gate": "4. SMT Divergence Reversal", "status": "PASS" if smt_passed else "WAITING", "detail": smt_info["reason"]})
         gates.append({"gate": "5. 5M 3-Candle Displacement & FVG", "status": "PASS" if disp_check["passed"] else "WAITING", "detail": disp_check["reason"]})
         gates.append({"gate": "6. Session Killzone", "status": "PASS" if session_info["allowed_to_trade"] else "FILTERED", "detail": session_info["reason"]})
+        gates.append({"gate": "7. Tier-1 USD News Blackout", "status": "FILTERED" if news_info["in_blackout"] else "PASS", "detail": news_info["reason"]})
 
-        if htf_mitigated and smt_passed and disp_check["passed"] and session_info["allowed_to_trade"]:
+        if htf_mitigated and smt_passed and disp_check["passed"] and session_info["allowed_to_trade"] and allowed_by_news:
             entry_price = disp_check["ce_50"]
             recent_lows = [s["price"] for s in swings_15m if s["type"] == "LOW"]
             if not recent_lows:
@@ -248,8 +255,9 @@ def evaluate_strategy(
         gates.append({"gate": "4. SMT Divergence Reversal", "status": "PASS" if smt_passed else "WAITING", "detail": smt_info["reason"]})
         gates.append({"gate": "5. 5M 3-Candle Displacement & FVG", "status": "PASS" if disp_check["passed"] else "WAITING", "detail": disp_check["reason"]})
         gates.append({"gate": "6. Session Killzone", "status": "PASS" if session_info["allowed_to_trade"] else "FILTERED", "detail": session_info["reason"]})
+        gates.append({"gate": "7. Tier-1 USD News Blackout", "status": "FILTERED" if news_info["in_blackout"] else "PASS", "detail": news_info["reason"]})
 
-        if htf_mitigated and smt_passed and disp_check["passed"] and session_info["allowed_to_trade"]:
+        if htf_mitigated and smt_passed and disp_check["passed"] and session_info["allowed_to_trade"] and allowed_by_news:
             entry_price = disp_check["ce_50"]
             recent_highs = [s["price"] for s in swings_15m if s["type"] == "HIGH"]
             if not recent_highs:
@@ -299,6 +307,7 @@ def evaluate_strategy(
         gates.append({"gate": "4. SMT Divergence Reversal", "status": "PASS" if smt_info["has_smt"] else "WAITING", "detail": smt_info["reason"]})
         gates.append({"gate": "5. 5M 3-Candle Displacement & FVG", "status": disp_status, "detail": disp_detail})
         gates.append({"gate": "6. Session Killzone", "status": "PASS" if session_info["allowed_to_trade"] else "FILTERED", "detail": session_info["reason"]})
+        gates.append({"gate": "7. Tier-1 USD News Blackout", "status": "FILTERED" if news_info["in_blackout"] else "PASS", "detail": news_info["reason"]})
 
     # Build the full, auditable reasoning chain
     reasoning_chain = {
@@ -308,6 +317,7 @@ def evaluate_strategy(
         "aligned": is_bullish_bias or is_bearish_bias,
         "session": session_info["session"],
         "killzone_active": session_info["is_killzone"],
+        "news_status": news_info,
         "current_price": curr_price,
         "gates": gates,
         "signal": setup_signal,

@@ -29,6 +29,10 @@ MAX_LEVERAGE = float(os.getenv("MAX_LEVERAGE", "10.0"))
 GOLD_SPREAD_USD = float(os.getenv("GOLD_SPREAD_USD", "0.25"))  # 25 cents spread
 SL_BUFFER_ATR_MULT = float(os.getenv("SL_BUFFER_ATR_MULT", "0.3"))
 MIN_RR_RATIO = float(os.getenv("MIN_RR_RATIO", "1.8"))
+MAX_DAILY_LOSS_PCT = float(os.getenv("MAX_DAILY_LOSS_PCT", "2.0")) / 100.0  # 2% max daily desk drawdown
+MAX_DAILY_LOSSES = int(os.getenv("MAX_DAILY_LOSSES", "2"))  # 2 consecutive losses halts desk
+PENDING_ORDER_TTL_BARS = int(os.getenv("PENDING_ORDER_TTL_BARS", "16"))  # 16 5M bars = 80 min TTL
+FOREX_OUNCES_PER_LOT = float(os.getenv("FOREX_OUNCES_PER_LOT", "100.0"))
 
 # Sessions / Killzones (UTC)
 USE_KILLZONES = os.getenv("USE_KILLZONES", "true").lower() in ("1", "true", "yes")
